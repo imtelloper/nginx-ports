@@ -24,9 +24,16 @@ command -v python3 >/dev/null 2>&1 && ok "python3 있음" || err "python3 없음
 command -v ss      >/dev/null 2>&1 && ok "ss(iproute2) 있음" || warn "ss 없음 — 'sudo apt install iproute2'"
 command -v nginx   >/dev/null 2>&1 && ok "nginx 있음" || warn "nginx 없음 — 이 PC에 nginx가 없으면 보여줄 게 없음"
 
-# 2) 스크립트 가져오기: install.sh 옆에 ports 파일이 있으면 복사, 없으면 다운로드
+# 2) 스크립트 가져오기
+#    - install.sh 를 디스크에서 직접 실행(./install.sh)했고 옆에 ports 파일이 있으면 복사
+#    - curl|bash 파이프 실행이면 SELF 가 실제 파일이 아니므로 무조건 다운로드
+#      (cwd 에 우연히 있는 무관한 ports 파일을 집어오는 사고 방지)
 mkdir -p "$BIN_DIR"
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+SELF="${BASH_SOURCE[0]:-$0}"
+SRC_DIR=""
+if [ -f "$SELF" ] && [ "$(basename -- "$SELF")" = "install.sh" ]; then
+  SRC_DIR="$(cd "$(dirname -- "$SELF")" && pwd)"
+fi
 if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/ports" ]; then
   cp "$SRC_DIR/ports" "$DEST"
   ok "로컬 파일에서 복사: $SRC_DIR/ports"
@@ -41,6 +48,13 @@ else
   ok "다운로드 완료: $REPO_RAW/ports"
 fi
 chmod +x "$DEST"
+
+# 받은 내용이 진짜 ports 스크립트인지 확인
+if ! head -1 "$DEST" | grep -q "python3"; then
+  err "설치된 파일이 ports 스크립트가 아닙니다. 다운로드가 잘못됐을 수 있어요:"
+  err "  head -3 $DEST"
+  exit 1
+fi
 ok "설치됨: $DEST"
 
 # 3) PATH 점검
