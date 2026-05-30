@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""
+ports — nginx 프록시 포트 한눈에 보기
+
+이 컴퓨터의 nginx(sites-enabled, conf.d)를 파싱해서
+  외부 listen 포트 → 서비스 → 백엔드 포트(들)
+매핑을 보여주고, 각 포트가 실제로 LISTEN 중인지/프로세스가 무엇인지 표시한다.
+
+사용법:
+  ports            한 번 출력
+  ports -w         htop처럼 2초마다 실시간 갱신 (Ctrl-C 종료)
+  ports -w 5       5초 간격
+  ports -j         JSON 출력 (스크립트/모니터링용)
+  ports -a         conf에 정의됐지만 비활성(LISTEN 안 함)인 것도 강조
+  ports --no-color 색 없이
+"""
+import os
+import re
+import sys
+import json
+import glob
+import time
+import subprocess
+
+NGINX_DIRS = [
+    "/etc/nginx/sites-enabled",
+    "/etc/nginx/conf.d",
+]
+
+# ---------- 색 ----------
+class C:
+    enabled = sys.stdout.isatty() and "--no-color" not in sys.argv
+    @classmethod
+    def w(cls, code, s):
+        return f"\033[{code}m{s}\033[0m" if cls.enabled else s
+
+def green(s):  return C.w("32", s)
+def red(s):    return C.w("31", s)
+def yellow(s): return C.w("33", s)
+def cyan(s):   return C.w("36", s)
+def dim(s):    return C.w("2", s)
+def bold(s):   return C.w("1", s)
+def mag(s):    return C.w("35", s)
+
+# ---------- nginx conf 파싱 ----------
+def strip_comments(text):
+    # 줄 단위로 # 이후 제거 (이 환경 conf엔 값 안에 # 없음)
+    out = []
+    for line in text.splitlines():
+        idx = line.find("#")
+        if idx >= 0:
+            line = line[:idx]
+        out.append(line)
+    return "\n".join(out)
+
+def find_blocks(text, keyword):
+    """ 'keyword [name] { ... }' 블록들을 (name, body) 로 반환 (중괄호 매칭) """
+    results = []
+    for m in re.finditer(r"\b" + keyword + r"\b([^{]*)\{", text):
+        name = m.group(1).strip()
+        depth = 1
+        i = m.end()
+        start = i
+        while i < len(text) and depth > 0:
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+            i += 1
+        body = text[start:i-1]
+        results.append((name, body))
+    return results
+
+def parse_upstreams(text):
+    ups = {}
+    for name, body in find_blocks(text, "upstream"):
+        servers = []
+        for sm in re.finditer(r"\bserver\s+([^\s;]+)", body):
+            servers.append(sm.group(1))
+        if name:
+            ups[name] = servers
+    return ups
+
+def parse_servers(text):
+    servers = []
+    for _, body in find_blocks(text, "server"):
+        listens = []
+        for lm in re.finditer(r"\blisten\s+([^;]+);", body):
+            spec = lm.group(1).strip()
+            # [::]:3080 / 0.0.0.0:80 / 3080 / 80 default_server ssl
+            pm = re.search(r"(?:\[::\]:|(?:\d+\.\d+\.\d+\.\d+):)?(\d+)", spec)
+            if pm:
+                port = pm.group(1)
+                if port not in listens:
+                    listens.append(port)
+        snames = []
+        sm = re.search(r"\bserver_name\s+([^;]+);", body)
+        if sm:
+            snames = sm.group(1).split()
+        proxies = []
+        for pp in re.finditer(r"\bproxy_pass\s+([^;]+);", body):
+            target = pp.group(1).strip()
+            proxies.append(target)
+        roots = re.findall(r"\broot\s+([^;]+);", body)
+        if listens:
+            servers.append({
+                "listen": listens,
+                "server_name": snames,
+                "proxy_pass": proxies,
+                "root": [r.strip() for r in roots],
+            })
+    return servers
+
+def load_config():
+    files = []
+    for d in NGINX_DIRS:
+        files.extend(sorted(glob.glob(os.path.join(d, "*"))))
+    files = [f for f in files if os.path.isfile(f) and not f.endswith(".swp")]
+
+    services = []
+    for f in files:
+        try:
+            with open(f, "r", errors="replace") as fh:
+                raw = fh.read()
+        except Exception:
+            continue
+        text = strip_comments(raw)
+        ups = parse_upstreams(text)
+        for srv in parse_servers(text):
+            srv["file"] = os.path.basename(f)
+            srv["upstreams"] = ups
+            services.append(srv)
+    return services
+
+# ---------- 실제 LISTEN 상태 ----------
+def get_listening():
+    """ {port:int -> set(process names)} """
+    listening = {}
+    try:
+        out = subprocess.check_output(["ss", "-ltnpH"], text=True, errors="replace")
+    except Exception:
+        out = ""
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local = parts[3]
+        m = re.search(r":(\d+)$", local)
+        if not m:
+            continue
+        port = int(m.group(1))
+        procs = set(re.findall(r'"([^"]+)"', line))
+        listening.setdefault(port, set()).update(procs)
+    return listening
+
+# ---------- proxy_pass 타깃 해석 ----------
+def resolve_target(target, upstreams):
+    """ proxy_pass 값 -> (label, [backend ports(int)], upstream_name or None) """
+    m = re.match(r"https?://([^/]+)", target)
+    if not m:
+        return (target, [], None)
+    hostpart = m.group(1)
+    # 직접 host:port
+    pm = re.search(r":(\d+)$", hostpart)
+    if pm:
+        return (hostpart, [int(pm.group(1))], None)
+    # upstream 이름
+    name = hostpart
+    if name in upstreams:
+        ports = []
+        for s in upstreams[name]:
+            p = re.search(r":(\d+)$", s)
+            if p:
+                ports.append(int(p.group(1)))
+        return (name, ports, name)
+    return (hostpart, [], None)
+
+def compress_ports(ports):
+    """ [8080,8081,8082,8083,8084,8085] -> '8080-8085' """
+    if not ports:
+        return ""
+    ps = sorted(set(ports))
+    runs = []
+    start = prev = ps[0]
+    for p in ps[1:]:
+        if p == prev + 1:
+            prev = p
+        else:
+            runs.append((start, prev))
+            start = prev = p
+    runs.append((start, prev))
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+# ---------- 한 행 구성 ----------
+def build_rows(services, listening):
+    rows = []
+    for srv in services:
+        for lport in srv["listen"]:
+            lp = int(lport)
+            ext_up = lp in listening
+            name = srv["file"].replace(".conf", "")
+            sname = " ".join(srv["server_name"]) if srv["server_name"] else ""
+
+            if srv["proxy_pass"]:
+                for tgt in srv["proxy_pass"]:
+                    label, bports, upname = resolve_target(tgt, srv["upstreams"])
+                    up = sum(1 for p in bports if p in listening)
+                    total = len(bports)
+                    procs = set()
+                    for p in bports:
+                        procs |= listening.get(p, set())
+                    rows.append({
+                        "listen": lp, "ext_up": ext_up, "service": name,
+                        "server_name": sname,
+                        "mode": f"lb×{total}" if total > 1 else "proxy",
+                        "target_label": label,
+                        "backend_ports": bports, "up": up, "total": total,
+                        "procs": sorted(procs), "kind": "proxy",
+                    })
+            elif srv["root"]:
+                rows.append({
+                    "listen": lp, "ext_up": ext_up, "service": name,
+                    "server_name": sname, "mode": "static",
+                    "target_label": srv["root"][0],
+                    "backend_ports": [], "up": 0, "total": 0,
+                    "procs": [], "kind": "static",
+                })
+    rows.sort(key=lambda r: r["listen"])
+    return rows
+
+# ---------- 렌더 ----------
+def health_cell(r):
+    if r["kind"] == "static":
+        return dim("static")
+    total, up = r["total"], r["up"]
+    if total == 0:
+        return dim("?")
+    dots = ""
+    if total <= 8:
+        # 포트별 점
+        dots = "".join(green("●") if p in r["_listen_set"] else red("○") for p in r["backend_ports"]) + " "
+    frac = f"{up}/{total}"
+    if up == total:
+        return dots + green(frac)
+    elif up == 0:
+        return dots + red(frac + " DOWN")
+    else:
+        return dots + yellow(frac)
+
+def render(rows, listening, show_all):
+    lset = set(listening.keys())
+    for r in rows:
+        r["_listen_set"] = lset
+
+    nginx_running = any("nginx" in p for ps in listening.values() for p in ps) or _nginx_proc()
+    head_status = green("● running") if nginx_running else red("● not running")
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"  {bold('nginx port map')}    nginx {head_status}    {dim(ts)}")
+    print()
+
+    H = ("LISTEN", "SERVICE", "MODE", "BACKEND", "PROC", "HEALTH")
+    widths = [8, 20, 7, 22, 18, 0]
+    print("  " + dim(
+        f"{H[0]:<{widths[0]}}{H[1]:<{widths[1]}}{H[2]:<{widths[2]}}"
+        f"{H[3]:<{widths[3]}}{H[4]:<{widths[4]}}{H[5]}"
+    ))
+    print("  " + dim("─" * 86))
+
+    for r in rows:
+        lp = f":{r['listen']}"
+        lp = green(f"{lp:<{widths[0]}}") if r["ext_up"] else red(f"{lp:<{widths[0]}}")
+        svc = cyan(f"{r['service']:<{widths[1]}}")
+        mode = r["mode"]
+        mode_c = mag(f"{mode:<{widths[2]}}") if r["kind"] != "static" else dim(f"{mode:<{widths[2]}}")
+        if r["kind"] == "static":
+            backend = r["target_label"]
+        else:
+            pr = compress_ports(r["backend_ports"])
+            backend = pr if pr else r["target_label"]
+        backend = f"{backend:<{widths[3]}}"
+        proc = ",".join(sorted(set(r["procs"]))) or "-"
+        if len(proc) > widths[4]:
+            proc = proc[:widths[4]-1] + "…"
+        proc = dim(f"{proc:<{widths[4]}}")
+        health = health_cell(r)
+        line = f"  {lp}{svc}{mode_c}{backend}{proc}{health}"
+        if show_all and not r["ext_up"]:
+            line += dim("  (nginx not listening!)")
+        print(line)
+
+    print()
+    total_listen = len(rows)
+    down_back = sum(1 for r in rows if r["total"] and r["up"] < r["total"])
+    down_ext = sum(1 for r in rows if not r["ext_up"])
+    summary = f"  {total_listen} endpoints"
+    if down_back:
+        summary += "  " + yellow(f"{down_back} with backend issues")
+    if down_ext:
+        summary += "  " + red(f"{down_ext} not bound by nginx")
+    if not down_back and not down_ext:
+        summary += "  " + green("all healthy")
+    print(summary)
+
+def _nginx_proc():
+    try:
+        subprocess.check_output(["pgrep", "-x", "nginx"], text=True)
+        return True
+    except Exception:
+        return False
+
+# ---------- main ----------
+def main():
+    argv = [a for a in sys.argv[1:] if a != "--no-color"]
+    as_json = "-j" in argv or "--json" in argv
+    show_all = "-a" in argv or "--all" in argv
+    watch = "-w" in argv or "--watch" in argv
+
+    interval = 2.0
+    for a in argv:
+        if re.fullmatch(r"\d+(\.\d+)?", a):
+            interval = float(a)
+
+    def once():
+        services = load_config()
+        listening = get_listening()
+        rows = build_rows(services, listening)
+        if as_json:
+            for r in rows:
+                r.pop("_listen_set", None)
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            render(rows, listening, show_all)
+
+    if watch and not as_json:
+        try:
+            while True:
+                sys.stdout.write("\033[2J\033[H")
+                once()
+                sys.stdout.write(dim(f"\n  refresh {interval}s · Ctrl-C to quit\n"))
+                sys.stdout.flush()
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            print()
+    else:
+        once()
+
+if __name__ == "__main__":
+    main()
